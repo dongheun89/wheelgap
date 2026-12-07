@@ -795,3 +795,48 @@ def test_dist_and_compare_to_are_refused(run):
     assert r["code"] == 2
     assert r["log"].startswith("::error::wheelgap: ") and "can't be combined with compare-to" in r["log"]
     assert r["summary"] == "" and r["gh"] == []
+
+
+SHARE = "https://wheelgap.github.io/tracker/check/"
+
+
+def test_a_public_repository_summary_ends_with_the_checker_link(record_step):
+    r = record_step(WHEELGAP_ARGS="uv.lock -p 3.13 -t linux-aarch64,musl-x86_64",
+                    WHEELGAP_REPO="owner/name", WHEELGAP_REPO_PRIVATE="false")
+    assert r["code"] == 0, r["log"]
+    assert r["summary"].endswith(
+        f"Share this result: {SHARE}?repo=owner/name&py=3.13&t=linux-aarch64,musl-x86_64\n"
+    )
+    # The report still comes first, and only once.
+    assert r["summary"].count("### wheelgap") == 1
+
+
+def test_a_private_repository_summary_has_no_share_line(record_step):
+    r = record_step(WHEELGAP_REPO="owner/name", WHEELGAP_REPO_PRIVATE="true")
+    assert r["code"] == 0, r["log"]
+    assert "Share this result" not in r["summary"]
+
+
+def test_share_false_keeps_the_line_out(record_step):
+    r = record_step(WHEELGAP_REPO="owner/name", WHEELGAP_REPO_PRIVATE="false", WHEELGAP_SHARE="false")
+    assert r["code"] == 0, r["log"]
+    assert "Share this result" not in r["summary"]
+
+
+def test_a_refused_run_does_not_offer_to_share(record_step):
+    r = record_step(WHEELGAP_REPO="owner/name", WHEELGAP_REPO_PRIVATE="false", STEP_CHECK_CODE="2")
+    assert r["code"] == 2 and r["summary"] == ""
+
+
+def test_share_link_follows_the_runs_targets_and_escapes_the_repo():
+    import subprocess
+    script = ROOT / "scripts" / "action_share_link.py"
+    env = {**os.environ, "WHEELGAP_REPO": "owner/name", "WHEELGAP_REPO_PRIVATE": "false"}
+    text = subprocess.run(
+        [sys.executable, str(script), "uv.lock", "--python=3.12,3.13", "-t", "linux-aarch64"],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert text == f"{SHARE}?repo=owner/name&py=3.12,3.13&t=linux-aarch64"
+    env.update(WHEELGAP_REPO_PRIVATE="true")
+    assert subprocess.run([sys.executable, str(script), "-p", "3.13"], env=env,
+                          capture_output=True, text=True, check=True).stdout == ""

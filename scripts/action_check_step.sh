@@ -30,4 +30,11 @@ if [ "$WHEELGAP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ "$
   report=$(pipx run --spec "$GITHUB_ACTION_PATH" wheelgap --markdown --no-quiet --exit-zero "$@" 2>/dev/null) \
     && [[ "$report" == "### wheelgap"* ]] && printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
 fi
+# A public repository's summary ends with the checker link for this same check, so the team is one click from a
+# result it can share. Private repositories get nothing: the page reads public repositories only, and the link is
+# the same URL the checker's toQuery builds. Python 3 is on every runner this Action supports.
+if [ "$code" -le 1 ] && [ "$WHEELGAP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] \
+   && share=$(python3 "$GITHUB_ACTION_PATH/scripts/action_share_link.py" "$@") && [ -n "$share" ]; then
+  printf '\nShare this result: %s\n' "$share" >> "$GITHUB_STEP_SUMMARY"
+fi
 exit "$code"
