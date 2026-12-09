@@ -1,6 +1,7 @@
 """`wheelgap init`: the [tool.wheelgap] table and the pull request gate workflow (src/wheelgap/init.py)."""
 
 import io
+from pathlib import Path
 import tomllib
 
 import pytest
@@ -309,10 +310,28 @@ def test_init_no_action_writes_hash_pinned_read_only_workflow(tmp_path):
     assert "--require-hashes --only-binary=:all:" in workflow
     assert "wheelgap==0.19.0 --hash=sha256:" in workflow
     assert "packaging==26.3 --hash=sha256:" in workflow
-    assert 'old="$BASE_SHA:./$lockfile"' in workflow
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in workflow
+    assert 'old="${parents[0]}:./$lockfile"' in workflow
+    assert "base.sha" not in workflow
     assert 'wheelgap.diff "$old" "./$lockfile"' in workflow
     assert 'exit "$result"' in workflow
     assert (root / "pyproject.toml").read_bytes().startswith(PYPROJECT)
+
+
+def test_init_no_action_workflow_is_read_by_the_strict_yaml_reader(tmp_path):
+    from wheelgap.suggest_targets import Suggestions, read_workflow_text
+
+    p = init.plan(uv_project(tmp_path), [], [], no_action=True)
+    found = Suggestions()
+    assert p.workflow is not None
+    read_workflow_text(p.workflow, "wheelgap.yml", found)
+    assert found.unreadable == []
+
+
+def test_docs_no_action_workflow_matches_the_generated_one():
+    # docs/ci.md shows the uv.lock workflow; it must not drift from what init --no-action writes.
+    docs = (Path(__file__).parent.parent / "docs" / "ci.md").read_text(encoding="utf-8")
+    assert init._plain_workflow("uv.lock") in docs
 
 
 def test_init_no_action_keeps_explicit_targets_without_pyproject(tmp_path, capsys):

@@ -30,6 +30,8 @@ PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+", re.ASCII)
 RELEASE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 ACTION_USE = re.compile(r"uses:\s*['\"]?wheelgap/wheelgap@", re.IGNORECASE)
 # Published universal wheels for the plain GitHub runner. Refresh both pins and the docs example together.
+# The tools `init --no-action` pins by hash. Update both lines (and docs/ci.md, which a test keeps equal to the
+# generated workflow) to the new release's wheels when releasing wheelgap.
 PLAIN_REQUIREMENTS = (
     "wheelgap==0.19.0 --hash=sha256:52b5849d9fd3f30658db4f9a80038b54d73378037cc974c867c64c88f99effbc",
     "packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
@@ -187,9 +189,9 @@ jobs:
   wheels:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
       - name: Install wheelgap
         shell: bash
@@ -202,11 +204,18 @@ jobs:
       - name: Check for new wheel gaps
         shell: bash
         env:
-          BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
+          HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
         run: |
           lockfile={quoted_lockfile}
-          old="$BASE_SHA:./$lockfile"
-          git cat-file -e "$BASE_SHA^{{commit}}"
+          # The checkout is the pull request merged into its base branch; its first parent is that base, so the
+          # comparison is exactly what merging changes (as the Action's compare-to: base does).
+          parents=($(git cat-file commit HEAD | awk '/^$/ {{ exit }} /^parent / {{ print $2 }}'))
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "${{#parents[@]}}" != 2 || "${{parents[1]}}" != "$HEAD_SHA" ]]; then
+            echo "::error::Expected actions/checkout's merge commit of the pull request"
+            echo 'Wheelgap could not find the base commit. See the check log.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          old="${{parents[0]}}:./$lockfile"
           test ! -e "$old" && test ! -L "$old" \\
             || {{ echo "::error::A file in the checkout shadows the base lockfile"; exit 2; }}
           report=$(mktemp "$RUNNER_TEMP/wheelgap.XXXXXX")

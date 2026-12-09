@@ -170,9 +170,9 @@ jobs:
   wheels:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0  # the base branch's lockfile is read from git
           persist-credentials: false
       - name: Install wheelgap
         shell: bash
@@ -186,11 +186,18 @@ jobs:
       - name: Check for new wheel gaps
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           lockfile=uv.lock
-          old="$BASE_SHA:./$lockfile"
-          git cat-file -e "$BASE_SHA^{commit}"
+          # The checkout is the pull request merged into its base branch; its first parent is that base, so the
+          # comparison is exactly what merging changes (as the Action's compare-to: base does).
+          parents=($(git cat-file commit HEAD | awk '/^$/ { exit } /^parent / { print $2 }'))
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "${#parents[@]}" != 2 || "${parents[1]}" != "$HEAD_SHA" ]]; then
+            echo "::error::Expected actions/checkout's merge commit of the pull request"
+            echo 'Wheelgap could not find the base commit. See the check log.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          old="${parents[0]}:./$lockfile"
           test ! -e "$old" && test ! -L "$old" \
             || { echo "::error::A file in the checkout shadows the base lockfile"; exit 2; }
           report=$(mktemp "$RUNNER_TEMP/wheelgap.XXXXXX")
