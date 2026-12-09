@@ -1,8 +1,8 @@
 """`wheelgap init`: the [tool.wheelgap] table and the pull request gate workflow (src/wheelgap/init.py)."""
 
 import io
-from pathlib import Path
 import tomllib
+from pathlib import Path
 
 import pytest
 from conftest import FIXTURES

@@ -210,7 +210,8 @@ jobs:
           # The checkout is the pull request merged into its base branch; its first parent is that base, so the
           # comparison is exactly what merging changes (as the Action's compare-to: base does).
           parents=($(git cat-file commit HEAD | awk '/^$/ {{ exit }} /^parent / {{ print $2 }}'))
-          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "${{#parents[@]}}" != 2 || "${{parents[1]}}" != "$HEAD_SHA" ]]; then
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "${{#parents[@]}}" != 2 \\
+                || "${{parents[1]}}" != "$HEAD_SHA" ]]; then
             echo "::error::Expected actions/checkout's merge commit of the pull request"
             echo 'Wheelgap could not find the base commit. See the check log.' >> "$GITHUB_STEP_SUMMARY"
             exit 2
