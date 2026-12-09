@@ -2034,6 +2034,128 @@ def test_fix_relaxed_changes_only_the_specifier(written, shown):
     assert fix.relaxed(written, "0.30.0") == shown
 
 
+PANDAS = "manylinux_2_17_x86_64.manylinux2014_x86_64"
+
+
+def pandas_project(tmp_path, monkeypatch, requires_python=">=3.10,<3.15", settings=""):
+    """#1038's example: a uv project that requires pandas>=2.1.1,<3, locked at 2.3.3, which has no cp315 wheel; 3.0.6
+    has one, and requires Python >=3.11. `settings`: the project's [tool.uv] table, if any."""
+
+    def files(version, pythons, requires):
+        names = [f"pandas-{version}-cp{p}-cp{p}-{PANDAS}.whl" for p in pythons] + [f"pandas-{version}.tar.gz"]
+        return [{"filename": name, "requires_python": requires} for name in names]
+
+    old = files("2.3.3", ["310", "311", "312", "313", "314"], ">=3.9")
+    new = files("3.0.6", ["311", "312", "313", "314", "315"], ">=3.11")
+    monkeypatch.setitem(FAKE_INDEX, "pandas", {"2.3.3": old, "3.0.6": new})
+    tool = f"\n[tool.uv]\n{settings}\n" if settings else ""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "app"\nversion = "0"\nrequires-python = "{requires_python}"\n'
+        f'dependencies = ["pandas>=2.1.1,<3"]\n{tool}',
+        encoding="utf-8",
+    )
+    wheels = ", ".join(f'{{ url = "https://files.example/{f["filename"]}" }}' for f in old[:-1])
+    (tmp_path / "uv.lock").write_text(
+        f'version = 1\nrequires-python = "{requires_python.replace(",", ", ")}"\n\n'
+        '[[package]]\nname = "app"\nversion = "0"\nsource = { editable = "." }\n'
+        'dependencies = [{ name = "pandas" }]\n\n'
+        '[package.metadata]\nrequires-dist = [{ name = "pandas", specifier = ">=2.1.1,<3" }]\n\n'
+        '[[package]]\nname = "pandas"\nversion = "2.3.3"\nsource = { registry = "https://pypi.org/simple" }\n'
+        f'sdist = {{ url = "https://files.example/pandas-2.3.3.tar.gz" }}\nwheels = [{wheels}]\n',
+        encoding="utf-8",
+    )
+    return [str(tmp_path / "uv.lock"), "-p", "3.15", "-t", "linux-x86_64", "--fix"]
+
+
+@pytest.mark.parametrize(
+    ("requires_python", "new", "options"),
+    [
+        # #1038: pandas>=3.0.6 left Python 3.10 no release, and the lock unsatisfiable. With the cap lifted, uv locks
+        # 2.3.3 for 3.10 and 3.x from 3.11 on, but only with --upgrade-package: the lock's 2.3.3 still satisfies it.
+        (">=3.10,<3.15", "pandas>=2.1.1,<4", " --upgrade-package pandas"),
+        (">=3.11,<3.15", "pandas>=3.0.6", ""),  # it leaves no Python of the lock out: the lower bound rises, as before
+    ],
+)
+def test_fix_lifts_the_cap_when_the_release_leaves_out_an_older_python_of_the_lock(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, requires_python, new, options
+):
+    args = pandas_project(tmp_path, monkeypatch, requires_python)
+    _, out, _ = run(capsys, *args)
+    how = (
+        f"In {tmp_path / 'pyproject.toml'}, change pandas>=2.1.1,<3 to {new}; then, in {tmp_path}, run "
+        f"uv lock{options}, then uv sync: uv moves each to the newest release your constraints allow, so check that "
+        "it's at least pandas==3.0.6, then run wheelgap again."
+    )
+    assert f"{how}\n" in out
+    _, data, _ = gap_wheels_json(capsys, *args)
+    cell = data["packages"][0]["fix"]["linux-x86_64"]
+    assert cell["how"] == how
+    assert cell["edits"] == [{"file": str(tmp_path / "pyproject.toml"), "from": "pandas>=2.1.1,<3", "to": new}]
+    (step,) = data["fix_commands"]
+    assert step["command"] == ["uv", "lock", *options.split()]
+    assert step["edits"] == [
+        {"file": str(tmp_path / "pyproject.toml"), "from": "pandas>=2.1.1,<3", "to": new, "script": False}
+    ]
+    assert step["expect"] == [{"package": "pandas", "at_least": "3.0.6", "targets": ["linux-x86_64"]}]
+
+
+@pytest.mark.parametrize("settings", ['fork-strategy = "fewest"', 'resolution = "lowest-direct"'])
+def test_fix_says_to_split_the_requirement_when_uv_may_not_fork_for_the_release(
+    capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, settings
+):
+    # #1038: with these settings, uv may keep one release for every Python (or the lowest), so a lifted cap may leave
+    # the lock as it is, and no edit is named: a requirement per Python range gets the release in for the newer ones.
+    args = pandas_project(tmp_path, monkeypatch, settings=settings)
+    _, out, _ = run(capsys, *args)
+    assert (
+        "Relax pandas>=2.1.1,<3 where the project requires it, so it allows pandas==3.0.6 (pandas==3.0.6 leaves out "
+        "Python 3.10, which the lock covers: split its requirement with a python_version marker, so Python 3.10 "
+        f"keeps an older release); then, in {tmp_path}, run uv lock --upgrade-package pandas --refresh-package app, "
+        "then uv sync: "
+    ) in out
+    assert "change pandas" not in out
+    _, data, _ = gap_wheels_json(capsys, *args)
+    assert data["packages"][0]["fix"]["linux-x86_64"]["edits"] is None
+    (step,) = data["fix_commands"]
+    assert "command" not in step and step["reason"]
+
+
+@pytest.mark.parametrize(
+    ("written", "shown"),
+    [
+        ("pandas>=2.1.1,<3", "pandas>=2.1.1,<4"),
+        ("pandas<3,>=2.1.1", "pandas<4,>=2.1.1"),  # the new cap goes where the old one was
+        ("pandas<=2.3.3", "pandas<4"),
+        # A pin becomes its lower bound, capped the same way.
+        ("pandas == 2.3.3", "pandas>=2.3.3,<4"),
+        ("pandas~=2.3", "pandas>=2.3,<4"),
+        ("pandas==2.*", "pandas>=2,<4"),
+        # Only the specifier changes: the name's spelling, extras, spacing before the marker and the marker stay.
+        (
+            "Pandas[pyarrow] >= 2.1.1, < 3 ; python_version >= '3.10'",
+            "Pandas[pyarrow]>=2.1.1,<4 ; python_version >= '3.10'",
+        ),
+        ("pandas (>=2.1.1,<3)", "pandas>=2.1.1,<4"),
+        # Every older release it allows stays allowed, so an exclusion below the release stays; one of it goes.
+        ("pandas>=2.1.1,!=2.2.0,<3", "pandas>=2.1.1,!=2.2.0,<4"),
+        ("pandas>=2.1.1,!=3.0.6", "pandas>=2.1.1"),
+        ("pandas>=2.1.1,!=3.0.*,<3", "pandas>=2.1.1,<4"),
+        ("pandas>=2.1.1,<3,<=3.5", "pandas>=2.1.1,<=3.5"),  # still capped: no cap of its own
+        ("pandas>3.1", None),  # a lower bound leaves it out
+        ("pandas===2.3.3", None),
+        ("not a requirement", None),
+        ("pandas @ https://example.com/pandas.tar.gz", None),
+    ],
+)
+def test_fix_lifted_keeps_every_older_release_allowed(written, shown):
+    assert fix.lifted(written, "3.0.6") == shown
+
+
+def test_fix_lifted_leaves_a_pre_release_out():
+    # Only a specifier that names a pre-release lets uv pick one by default, and <4 names none.
+    assert fix.lifted("pandas>=2.1.1,<3", "3.0.0rc1") is None
+
+
 def test_fix_quotes_the_requirement_as_the_file_writes_it(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch):
     # #862 review: asyncpg[sa]==0.29.0 was quoted as asyncpg==0.29.0, which isn't in the file, and replaced by
     # asyncpg>=0.30.0, which drops the extra (lxml[html_clean] lost lxml-html-clean); spaces broke a find-and-replace.

@@ -580,7 +580,12 @@ values have `kind` and that kind's keys:
   as `850 days`, `span` is the duration and `cutoff` is `null`, since the time it gives moves every run), `how` (what to run or change:
   for a `uv.lock` whose project or script pins or caps the package below the release, the edit comes first, as in "In
   packages/svc/pyproject.toml, change asyncpg[sa] == 0.29.0 to asyncpg[sa]>=0.30.0; then, in the project folder, run
-  uv lock, then uv sync", and where wheelgap can't tell which file writes the requirement, it says what to relax),
+  uv lock, then uv sync"; when the release's `Requires-Python` leaves out the lowest Python the lock covers, the edit
+  lifts the cap instead of raising the lower bound, so that Python keeps an older release ("change pandas>=2.1.1,<3
+  to pandas>=2.1.1,<4; then ... run uv lock --upgrade-package pandas", which uv's default fork strategy locks per
+  Python; when uv doesn't resolve as it does by default (a `resolution` other than `highest`, a `fork-strategy` other
+  than `requires-python`, or `prerelease = "allow"`), no edit is named, and it says to split the requirement with a
+  `python_version` marker), and where wheelgap can't tell which file writes the requirement, it says what to relax),
   `how_parts` (`how` in pieces, `{"text": ..., "code": true|false}`, whose texts joined give `how`: `code` is true for
   each file, requirement and command, so a report can show each one on its own), `constraint` (`null`, or `file`,
   `requirements`, `allows` and `via`: your own requirement, or `-c` constraint, and whether the release fits it),

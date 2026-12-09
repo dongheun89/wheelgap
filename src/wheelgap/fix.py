@@ -29,7 +29,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from packaging.markers import Marker
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -95,6 +95,9 @@ class Cell:
     held: tuple[tuple[str, str], ...] = ()
     # NONE with a NO_FIX reason, --build-info: what to install to build it from source on the target's distro
     build: SystemPackages | None = None
+    # UPGRADE: the Requires-Python of each live file of `version` (None for a file that declares none), as --suggest
+    # read them; None when not known. A uv.lock's edit keeps the lock's older Pythons when it leaves them out (#1038).
+    requires_python: tuple[str | None, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -171,12 +174,16 @@ def plan(
                 else:
                     cells.append(Cell(r, t, source, NONE, version=newer, reason=HELD_BACK, held=blockers))
                 continue
+            requires = None if found is None else found.requires_python.get(t)
             if found is not None and t in found.found:
-                cells.append(Cell(r, t, source, UPGRADE, version=found.found[t], fill=fill))
+                cells.append(Cell(r, t, source, UPGRADE, version=found.found[t], fill=fill, requires_python=requires))
                 continue
             if found is not None and t in found.beyond and found.cutoff is not None:  # only past exclude-newer
                 version, uploaded = found.beyond[t]
-                cells.append(Cell(r, t, source, UPGRADE, version=version, fill=fill, cutoff=(found.cutoff, uploaded)))
+                cutoff = found.cutoff, uploaded
+                cells.append(
+                    Cell(r, t, source, UPGRADE, version=version, fill=fill, cutoff=cutoff, requires_python=requires)
+                )
                 continue
             if fill is not None:
                 cells.append(Cell(r, t, source, GAP_WHEEL, fill=fill))
@@ -235,7 +242,8 @@ def _one_landing(cells: list[Cell], held_instead: dict[int, Cell], parents: UvPa
             )
         ):
             for i in rest:
-                out[i] = replace(cells[i], version=landing)
+                same = cells[i].version == landing  # else the release's Requires-Python isn't known here
+                out[i] = replace(cells[i], version=landing, requires_python=cells[i].requires_python if same else None)
         else:
             for i in landed:
                 out[i] = held_instead[id(cells[i])]
@@ -1494,6 +1502,64 @@ def relaxed(requirement: str, version: str) -> str | None:
     least that release, then the clauses that still allow it and bound it from above (<3, !=2.1.1), in the order
     written; an exclusion below the release is moot. The name's spelling, the extras and the marker stay as written.
     The lock's release no longer satisfies it, so a plain `uv lock` has to move it. None when it can't be read."""
+
+    def clauses(specs: list[Specifier], v: Version) -> list[str]:
+        kept = []
+        for s in specs:
+            if s.operator not in ("<", "<=", "!=") or not s.contains(v, prereleases=True):
+                continue
+            try:
+                if s.operator == "!=" and Version(s.version) < v:
+                    continue
+            except InvalidVersion:  # a wildcard (!=0.29.*): kept
+                pass
+            kept.append(str(s))
+        return [f">={version}", *kept]
+
+    return _respecified(requirement, version, clauses)
+
+
+def lifted(requirement: str, version: str) -> str | None:
+    """#1038: for a release whose Requires-Python leaves out an older Python the lock covers, which relaxed's lower
+    bound would leave no release at all: a requirement that leaves `version` out, as its file writes it, with only its
+    version specifier changed to let it in while every older release it allows stays allowed (`pandas>=2.1.1,<3` ->
+    `pandas>=2.1.1,<4`), so uv can lock the old release there and this one on the newer Pythons. The clauses that
+    allow the release stay, in the order written; an upper bound (<, <=) that leaves it out gives way to the next major
+    release's (<4 for 3.0.6), unless a clause that stays bounds it from above, an exclusion of it (!=) goes, and a pin
+    (==, ==X.*, ~=) becomes its lower bound, capped the same way. The name's spelling, the extras and the marker stay
+    as written. The lock's release still satisfies it, so `uv lock` needs --upgrade-package to move it. None when it
+    can't be read, a lower bound or === leaves the release out, or the release is a pre-release (no specifier would
+    name one, and uv picks a pre-release only where one does)."""
+
+    def clauses(specs: list[Specifier], v: Version) -> list[str] | None:
+        if v.is_prerelease:
+            return None
+        out: list[str] = []
+        cap = None  # where the first bound from above that leaves the release out was
+        capped = False  # whether a clause that stays bounds it from above
+        for s in specs:
+            if s.contains(v, prereleases=True):
+                out.append(str(s))
+                capped = capped or s.operator not in (">", ">=", "!=")
+            elif s.operator in ("<", "<=", "==", "~="):
+                if s.operator in ("==", "~="):
+                    out.append(f">={s.version.removesuffix('.*')}")
+                cap = len(out) if cap is None else cap
+            elif s.operator != "!=":  # >, >= or ===
+                return None
+        if cap is not None and not capped:
+            out.insert(cap, f"<{v.major + 1}")
+        return out
+
+    return _respecified(requirement, version, clauses)
+
+
+def _respecified(
+    requirement: str, version: str, clauses: Callable[[list[Specifier], Version], list[str] | None]
+) -> str | None:
+    """`requirement`, as its file writes it, with only its version specifier changed to what `clauses` makes of its
+    clauses and the release: the name's spelling, the extras and the marker stay as written. None when it can't be
+    read, `clauses` gives None, or the new specifier leaves the release out."""
     try:
         req, v = Requirement(requirement), Version(version)
     except (InvalidRequirement, InvalidVersion):
@@ -1505,21 +1571,15 @@ def relaxed(requirement: str, version: str) -> str | None:
     spec = body.strip()
     if spec.startswith("(") and spec.endswith(")"):  # PEP 508's NAME (SPEC) form
         spec = spec[1:-1]
-    kept = []
+    specs = []
     for clause in (c.strip() for c in spec.split(",") if c.strip()):
         try:
-            s = next(iter(SpecifierSet(clause)))
+            specs.append(next(iter(SpecifierSet(clause))))
         except (InvalidSpecifier, StopIteration):
             return None
-        if s.operator not in ("<", "<=", "!=") or not s.contains(v, prereleases=True):
-            continue
-        try:
-            if s.operator == "!=" and Version(s.version) < v:
-                continue
-        except InvalidVersion:  # a wildcard (!=0.29.*): kept
-            pass
-        kept.append(str(s))
-    out = requirement[: head.end()].rstrip() + ",".join([f">={version}", *kept])
+    if (written := clauses(specs, v)) is None:
+        return None
+    out = requirement[: head.end()].rstrip() + ",".join(written)
     if semicolon:
         out += body[len(body.rstrip()) :] + semicolon + marker  # the marker and the spacing before it, as written
     try:
@@ -1638,12 +1698,28 @@ def _holders(cell: Cell) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _leaves_out_floor(cell: Cell) -> bool:
+    """#1038: whether a live file of an upgrade cell's release leaves out the lowest Python a uv.lock covers, by its
+    Requires-Python's lower bound (the only bound uv reads). False when that can't be told."""
+    floor = _lowest_python(cell.source.requires_python)
+    return (
+        floor is not None
+        and cell.requires_python is not None
+        and not all(pypi._uv_takes_python({"requires_python": r}, floor) for r in cell.requires_python)
+    )
+
+
 def edits(cell: Cell) -> tuple[Edit, ...] | None:
     """For an upgrade cell of a uv.lock: the edits that let the release in, each requirement quoted from the file that
     writes it (a workspace member's own pyproject.toml, a script's `# /// script` block). () when nothing the project
     writes holds it back; None when something does but wheelgap can't tell exactly what or where (the file can't be
     read, or the files don't say what the lock recorded): then no edit is directed. A requirement whose marker
-    can't be decided on the target counts as holding it back."""
+    can't be decided on the target counts as holding it back.
+
+    A release whose Requires-Python leaves out the lowest Python the lock covers (#1038) can't be every Python's: a
+    lower bound raised to it would leave that Python no release, so the requirement's cap is lifted instead (lifted),
+    and uv's default fork strategy locks the old release there and this one on the newer Pythons. Under other
+    resolution settings uv may keep the old release (or the lowest) everywhere, so no edit is directed then."""
     source, pkg = cell.source, cell.row.package
     recorded = lock_requirements(cell)
     if not recorded or cell.version is None:
@@ -1684,9 +1760,12 @@ def edits(cell: Cell) -> tuple[Edit, ...] | None:
     # (a uv.toml's constraint-dependencies) holds it back, and an edit named here could leave the lock as it is.
     if not found or _specs([w for _, w in found]) != _specs(recorded):
         return None
+    lift = _leaves_out_floor(cell)
+    if lift and not _default_resolution(source):
+        return None
     out = []
     for file, old in found:
-        if (new := relaxed(old, cell.version)) is None:
+        if (new := (lifted if lift else relaxed)(old, cell.version)) is None:
             return None
         out.append(Edit(file, old, new, script=source.uv_script is not None))
     return tuple(dict.fromkeys(out))
@@ -1795,11 +1874,15 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
         found: dict[Edit, None] = {}
         relax: dict[str, None] = {}
         held: list[Cell] = []  # the cells whose requirement can't be edited for them
-        upgrade: list[str] = []  # the names uv lock needs --upgrade-package for: the edits make uv re-resolve the rest
+        # The names uv lock needs --upgrade-package for: an edit that raises the lower bound makes uv re-resolve the
+        # rest, but a lifted cap (#1038) still allows the locked release, which a plain uv lock keeps.
+        upgrade: list[str] = []
         for c in cells:
             wanted = edits(c)
             if wanted:
                 found.update(dict.fromkeys(wanted))
+                if _leaves_out_floor(c):
+                    upgrade.append(c.row.package.name)
                 continue
             upgrade.append(c.row.package.name)
             if wanted is None:
@@ -1816,10 +1899,20 @@ def _how(source: Source, cells: list[Cell], code: Callable[[str], str] = _plain)
                 steps.append(f"In {place}, change " + ", ".join(f"{code(e.old)} to {code(e.new)}" for e in es))
             if relax:
                 whose = "the script" if source.uv_script is not None else "the project"
-                steps.append(
+                relaxing = (
                     f"Relax {', '.join(map(code, relax))} where {whose} requires it, so it allows "
                     f"{', '.join(map(code, _pins(held)))}"
                 )
+                # #1038: a release that leaves out the lock's lowest Python can't be every Python's; outside uv's
+                # default resolution, only a requirement per Python range gets it in for the newer ones alone.
+                if split := _pins([c for c in held if _leaves_out_floor(c)]):
+                    one, floor = len(split) == 1, _lowest_python(source.requires_python)
+                    relaxing += (
+                        f" ({', '.join(map(code, split))} {'leaves' if one else 'leave'} out Python {floor}, which "
+                        f"the lock covers: split {'its requirement' if one else 'their requirements'} with a "
+                        f"{code('python_version')} marker, so Python {floor} keeps an older release)"
+                    )
+                steps.append(relaxing)
             steps = steps[:1] + [step[0].lower() + step[1:] for step in steps[1:]]  # one sentence
             args = [arg for n in dict.fromkeys(upgrade) for arg in ("--upgrade-package", n)]
             # A project whose dependencies uv builds (dynamic, from a requirements file) keeps its cached metadata:
