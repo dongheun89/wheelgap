@@ -59,6 +59,9 @@ It exits 0 when it wrote the files (or with `--dry-run`, or when you answer no),
 folder named `init` in the current directory is still checked as an input: `wheelgap ./init` or `wheelgap init` both
 read it.
 
+Use `--no-action` to generate the [hash-pinned shell workflow](ci.md#without-the-action) instead of using the
+wheelgap Action. The default workflow and GitLab job are unchanged.
+
 ## Targets
 
 ### `-p`, `--python` {#python}

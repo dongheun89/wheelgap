@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import re
+import shlex
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -28,6 +29,11 @@ WORKFLOW = ".github/workflows/wheelgap.yml"
 PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+", re.ASCII)
 RELEASE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 ACTION_USE = re.compile(r"uses:\s*['\"]?wheelgap/wheelgap@", re.IGNORECASE)
+# Published universal wheels for the plain GitHub runner. Refresh both pins and the docs example together.
+PLAIN_REQUIREMENTS = (
+    "wheelgap==0.19.0 --hash=sha256:52b5849d9fd3f30658db4f9a80038b54d73378037cc974c867c64c88f99effbc",
+    "packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
+)
 LIBC_FLAGS = (("glibc", "--glibc"), ("musl", "--musl"), ("macos", "--macos"))
 
 
@@ -69,6 +75,9 @@ def make_parser(prog: str) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-t", "--target", action="append", default=[], help="the platforms to check, instead of the ones found"
+    )
+    parser.add_argument(
+        "--no-action", action="store_true", help="use a hash-pinned wheelgap install instead of the wheelgap Action"
     )
     how = parser.add_mutually_exclusive_group()
     how.add_argument("-y", "--yes", action="store_true", help="write without asking")
@@ -164,6 +173,70 @@ jobs:
 """
 
 
+def _plain_workflow(args: str) -> str:
+    lockfile, *options = args.split()
+    quoted_lockfile = shlex.quote(lockfile)
+    diff_args = shlex.join(options)
+    diff_tail = f" {diff_args}" if diff_args else ""
+    requirements = "\n".join(f"          {line}" for line in PLAIN_REQUIREMENTS)
+    return f"""name: wheelgap
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  wheels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install wheelgap
+        shell: bash
+        run: |
+          python3 -I -m venv "$RUNNER_TEMP/wheelgap"
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m pip --isolated install --index-url https://pypi.org/simple \\
+            --require-hashes --only-binary=:all: -r /dev/stdin <<'REQUIREMENTS'
+{requirements}
+          REQUIREMENTS
+      - name: Check for new wheel gaps
+        shell: bash
+        env:
+          BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
+        run: |
+          lockfile={quoted_lockfile}
+          old="$BASE_SHA:./$lockfile"
+          git cat-file -e "$BASE_SHA^{{commit}}"
+          test ! -e "$old" && test ! -L "$old" \\
+            || {{ echo "::error::A file in the checkout shadows the base lockfile"; exit 2; }}
+          report=$(mktemp "$RUNNER_TEMP/wheelgap.XXXXXX")
+          trap 'rm -f "$report"' EXIT
+          result=0
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m wheelgap.diff "$old" "./$lockfile"{diff_tail} --json \\
+            > "$report" || result=$?
+          if [[ "$result" == 0 || "$result" == 1 ]]; then
+            "$RUNNER_TEMP/wheelgap/bin/python" -I - "$report" <<'PYTHON' || result=2
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          if "running_python" in report:
+              sys.exit("Specify a project Python in pyproject.toml, .python-version, or with -p.")
+          print(json.dumps(report, indent=2))
+          PYTHON
+          fi
+          case "$result" in
+            0) echo 'No new or worse wheel gaps.' >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo '::error file={lockfile}::Wheelgap found new or worse gaps; see the check log.'
+               echo 'New or worse wheel gaps. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo '::error::Wheelgap could not compare the lockfiles; see the check log.'
+               echo 'Wheelgap could not compare the lockfiles. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          exit "$result"
+"""
+
+
 def _gitlab(args: str, version: str, changes: list[str]) -> str:
     # docs/ci.md's GitLab CI job.
     listed = "".join(f"        - {path}\n" for path in changes)
@@ -180,7 +253,9 @@ def _gitlab(args: str, version: str, changes: list[str]) -> str:
 """
 
 
-def plan(root: Path, args_python: list[str], args_target: list[str], version: str = __version__) -> Plan:
+def plan(
+    root: Path, args_python: list[str], args_target: list[str], version: str = __version__, *, no_action: bool = False
+) -> Plan:
     if not root.is_dir():
         raise InitError(f"{root}: not a folder")
     if not (root / ".git").exists():
@@ -267,7 +342,9 @@ def plan(root: Path, args_python: list[str], args_target: list[str], version: st
 
     workflows = root / ".github" / "workflows"
     gitlab_only = (root / ".gitlab-ci.yml").is_file() and not (root / ".github").is_dir()
-    workflow = None if gitlab_only else _workflow(args, version)
+    if no_action and gitlab_only:
+        raise InitError("--no-action selects a GitHub Actions workflow, but this is a GitLab-only project")
+    workflow = None if gitlab_only else _plain_workflow(args) if no_action else _workflow(args, version)
     if workflow is not None:
         for path in sorted(workflows.glob("*.y*ml")) if workflows.is_dir() else []:
             name = path.relative_to(root).as_posix()
@@ -350,7 +427,7 @@ def write(p: Plan) -> None:
 def main(argv: list[str], prog: str = "wheelgap init") -> int:
     args = make_parser(prog).parse_args(argv)
     try:
-        p = plan(Path(args.dir), args.python, args.target)
+        p = plan(Path(args.dir), args.python, args.target, no_action=args.no_action)
     except InitError as e:
         print(f"wheelgap: error: {e}", file=sys.stderr)
         return 2

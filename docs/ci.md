@@ -149,6 +149,80 @@ or not `comment: true` posts it.
 The step's result is wheelgap's exit code: [`--fail-on missing`](cli.md#fail-on), [`--ignore`](cli.md#ignore) and
 [`--exit-zero`](cli.md#exit-zero) in `args` work as they do on the command line.
 
+### Without the Action {#without-the-action}
+
+Use `wheelgap init --no-action --yes` if you want the pull request gate without the wheelgap GitHub Action.
+The workflow still needs GitHub's checkout action. It uses plain shell steps, installs only the verified wheels
+for an exact wheelgap release and its dependency, and compares the pull request's checkout with its base commit.
+If neither side names a target Python, the gate refuses to use the runner's own Python.
+
+The check still fails on new or worse gaps and flags the lockfile in GitHub. Details are in the step log; the
+summary shows the outcome. It does not post or update PR comments, emit package-level annotations, or add the
+Action's suggested fixes. No pull request write permission is needed. Review and update both wheel hashes when
+changing the tool pins.
+
+```yaml
+name: wheelgap
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  wheels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install wheelgap
+        shell: bash
+        run: |
+          python3 -I -m venv "$RUNNER_TEMP/wheelgap"
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m pip --isolated install --index-url https://pypi.org/simple \
+            --require-hashes --only-binary=:all: -r /dev/stdin <<'REQUIREMENTS'
+          wheelgap==0.19.0 --hash=sha256:52b5849d9fd3f30658db4f9a80038b54d73378037cc974c867c64c88f99effbc
+          packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+          REQUIREMENTS
+      - name: Check for new wheel gaps
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          lockfile=uv.lock
+          old="$BASE_SHA:./$lockfile"
+          git cat-file -e "$BASE_SHA^{commit}"
+          test ! -e "$old" && test ! -L "$old" \
+            || { echo "::error::A file in the checkout shadows the base lockfile"; exit 2; }
+          report=$(mktemp "$RUNNER_TEMP/wheelgap.XXXXXX")
+          trap 'rm -f "$report"' EXIT
+          result=0
+          "$RUNNER_TEMP/wheelgap/bin/python" -I -m wheelgap.diff "$old" "./$lockfile" --json \
+            > "$report" || result=$?
+          if [[ "$result" == 0 || "$result" == 1 ]]; then
+            "$RUNNER_TEMP/wheelgap/bin/python" -I - "$report" <<'PYTHON' || result=2
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              report = json.load(f)
+          if "running_python" in report:
+              sys.exit("Specify a project Python in pyproject.toml, .python-version, or with -p.")
+          print(json.dumps(report, indent=2))
+          PYTHON
+          fi
+          case "$result" in
+            0) echo 'No new or worse wheel gaps.' >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo '::error file=uv.lock::Wheelgap found new or worse gaps; see the check log.'
+               echo 'New or worse wheel gaps. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo '::error::Wheelgap could not compare the lockfiles; see the check log.'
+               echo 'Wheelgap could not compare the lockfiles. See the check log.' >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          exit "$result"
+```
+
+This example assumes the generated `[tool.wheelgap]` table or the project's `.python-version` alongside
+the lockfile. If there is no `pyproject.toml`, init writes the selected target settings into the check command.
+
 ### Sharing the result {#share}
 
 For a public repository on github.com, the job summary ends with "Share this result:" and a link to the
