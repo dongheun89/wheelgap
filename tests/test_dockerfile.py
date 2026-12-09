@@ -4658,6 +4658,61 @@ def test_cli_dockerfile_inputs_uv_exclude_newer(tmp_path, capsys, fake_pypi, mon
         assert (package["error"] is None) if error is None else (error in package["error"])
 
 
+@pytest.mark.parametrize(
+    ("instructions", "versions"),
+    [
+        ("ENV UV_EXCLUDE_NEWER=2024-05-28\nRUN uv pip install --system -r uv.txt", ["2.32.2"]),
+        ("RUN UV_EXCLUDE_NEWER=2024-05-28 uv pip install --system -r uv.txt", ["2.32.2"]),
+        (
+            "ENV UV_EXCLUDE_NEWER 2024-05-28\nRUN UV_EXCLUDE_NEWER=2024-06-01 uv pip install --system -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "ENV UV_EXCLUDE_NEWER=not-a-date\nRUN uv pip install --system --exclude-newer 2024-06-01 -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "ENV UV_EXCLUDE_NEWER=2024-05-28\n"
+            "RUN UV_EXCLUDE_NEWER='' uv pip install --system --exclude-newer 2024-06-01 -r uv.txt",
+            ["2.32.3"],
+        ),
+        (
+            "RUN UV_EXCLUDE_NEWER=2024-05-28 uv pip install --system 'requestslike<=2.32.3' && "
+            "uv pip install --system 'requestslike<=2.32.3'",
+            ["2.32.2", "2.32.3"],
+        ),
+    ],
+)
+def test_cli_dockerfile_uv_cutoff_environment(tmp_path, capsys, fake_pypi, monkeypatch, instructions, versions):
+    from conftest import FAKE_INDEX
+
+    monkeypatch.setitem(FAKE_INDEX, "requestslike", _REQUESTS_LIKE)
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\nCOPY uv.txt ./\n{instructions}\n", ["uv.txt"])
+    (tmp_path / "uv.txt").write_text("requestslike<=2.32.3\n", encoding="utf-8")
+    main(["--dockerfile", str(path), "--dockerfile-inputs", "--json", "--no-cache"])
+    packages = json.loads(capsys.readouterr().out)["packages"]
+    assert all(package["error"] is None for package in packages)
+    assert [package["version"] for package in packages] == versions
+
+
+@pytest.mark.parametrize(
+    ("before", "run", "message"),
+    [
+        ("ENV UV_EXCLUDE_NEWER=\n", "RUN", "UV_EXCLUDE_NEWER must be a date"),
+        ("", 'RUN UV_EXCLUDE_NEWER=""', "UV_EXCLUDE_NEWER must be a date"),
+        ("ENV UV_EXCLUDE_NEWER=$UNKNOWN\n", "RUN", "UV_EXCLUDE_NEWER is set to a value wheelgap can't read"),
+        ("ARG UV_EXCLUDE_NEWER\n", "RUN", "UV_EXCLUDE_NEWER is set to a value wheelgap can't read"),
+        ("ARG UV_EXCLUDE_NEWER=2024-05-28\n", "RUN", "ARG UV_EXCLUDE_NEWER may change"),
+        ("COPY uv.toml ./\nENV UV_EXCLUDE_NEWER=2024-05-28\n", "RUN", "uv.toml, which uv reads"),
+    ],
+)
+def test_dockerfile_uv_cutoff_environment_refuses_unreadable_values(tmp_path, before, run, message):
+    path = _context(tmp_path, f"FROM python:3.12\nWORKDIR /app\n{before}{run} uv pip install --system six\n")
+    (tmp_path / "uv.toml").write_text('exclude-newer = "2024-06-01"\n', encoding="utf-8")
+    with pytest.raises(DockerfileError, match=re.escape(message)):
+        dockerfile_requirements(path)
+
+
 def test_cli_dockerfile_inputs_uv_exclude_newer_pin_uploaded_after(tmp_path, capsys, fake_pypi, monkeypatch):
     # A pin uploaded after the cutoff is unknown, since uv won't install it; each install keeps its own cutoff, on
     # one RUN too.
@@ -7392,7 +7447,7 @@ _RISKY = (
     "PIP_REQUIRE_HASHES PIP_FIND_LINKS PIP_NO_INDEX PIP_TRUSTED_HOST PIP_CONFIG_FILE PIP_USER PIP_TARGET PIP_PYTHON "
     "PIP_NO_DEPS PIP_UPGRADE_STRATEGY PIP_USE_FEATURE PIP_VERSION PIP_SOMETHING_NEW PIP_index_url UV_INDEX "
     "UV_INDEX_URL UV_DEFAULT_INDEX UV_EXTRA_INDEX_URL UV_FIND_LINKS UV_INDEX_STRATEGY UV_NO_BINARY "
-    "UV_NO_BINARY_PACKAGE UV_NO_BUILD UV_PRERELEASE UV_RESOLUTION UV_EXCLUDE_NEWER UV_CONSTRAINT UV_OVERRIDE "
+    "UV_NO_BINARY_PACKAGE UV_NO_BUILD UV_PRERELEASE UV_RESOLUTION UV_CONSTRAINT UV_OVERRIDE "
     "UV_PYTHON UV_PYTHON_PREFERENCE UV_CONFIG_FILE UV_NO_CONFIG UV_TORCH_BACKEND UV_SOMETHING_NEW"
 ).split()
 

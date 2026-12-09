@@ -3359,7 +3359,9 @@ class _Install:
     # A PyTorch line's --extra-index-url (https://download.pytorch.org/whl/cpu, ...), for #958's name listing. None
     # for --index-url, where pip and uv look nowhere else, so a name that index doesn't serve fails to install.
     pytorch_url: str | None = None
-    exclude_newer: str | None = None  # a uv line's --exclude-newer, as written: uv leaves out files uploaded after it
+    exclude_newer: str | None = None  # a uv line's upload cutoff, as written
+    # None means no override; the tuple can hold an unreadable RUN prefix.
+    cutoff_prefix: tuple[str | None] | None = None
 
 
 def _up_the_tree(folder: str) -> Iterable[str]:
@@ -3567,6 +3569,7 @@ class _RunReader:
         arg_values: Mapping[str, bool] | None = None,
         bash: bool = False,
         body: str = "",
+        has_cutoff_env: bool = False,
     ) -> list[_Install]:
         """The installs of one RUN, in order. `arg_values` names the variables in `env` that are ARGs, with whether
         --build-arg gave the value: an install that uses one gets a note, since another build may set another.
@@ -3799,6 +3802,7 @@ class _RunReader:
                     words = [_Word(f"{wrapper} {rest}", exact=False)]
             prefixed = len(assigns)  # `NAME=value command`: for that command alone
             prefix: dict[str, str | None] = {}
+            cutoff_prefix: tuple[str | None] | None = None
             builtin = bool(words) and words[0].exact and words[0].text in _SETTING_BUILTINS
             # Before a POSIX special builtin (`:`, `eval`, `set`...) a NAME=value stays set in the shell: not in bash
             # (outside --posix), and not after `command` or `builtin`, which drop that.
@@ -3859,7 +3863,16 @@ class _RunReader:
             for position, (name, value) in enumerate(assigns):
                 if name.startswith("UV_"):
                     uv_settings.add(name)
-                if _installer_setting(name):
+                if (
+                    name == "UV_EXCLUDE_NEWER"
+                    and position < prefixed
+                    and not wrappers
+                    and words
+                    and words[0].exact
+                    and posixpath.basename(words[0].text) == "uv"
+                ):
+                    cutoff_prefix = (value.text if value.exact else None,)
+                elif _installer_setting(name):
                     risky_setting = name
                 if name in _UV_VALUES:
                     given = value.text if value.exact else None
@@ -3890,6 +3903,8 @@ class _RunReader:
                     python_env[name] = [*(python_env.get(name) or []), *value.text.split(":")] if known else None
             if words and words[0].exact and words[0].text == "unset" and not settles:
                 operands = [word.text for word in words[1:]]
+                if has_cutoff_env and ("UV_EXCLUDE_NEWER" in operands or any(not word.exact for word in words[1:])):
+                    risky_setting = "unset may change UV_EXCLUDE_NEWER:"
                 if all(word.exact for word in words[1:]) and not any(
                     text.startswith("-") and "f" in text for text in operands
                 ):
@@ -3969,8 +3984,11 @@ class _RunReader:
                 kind, detail = self._classify(number, words, cwd, uv_system, stop, stdin) if words else ("shell", "")
             if kind in ("install", "installer-tools", "pip"):
                 names_installer = True
+            if cutoff_prefix is not None and (not isinstance(detail, _Install) or not detail.uv):
+                risky_setting = "UV_EXCLUDE_NEWER"
             if isinstance(detail, _Install):
                 if detail.uv:
+                    detail.cutoff_prefix = cutoff_prefix
                     uv_installs.append(detail)
                     sees = dict(run_values)
                     for name, given in prefix.items():
@@ -5499,6 +5517,7 @@ def _dockerfile_requirements(
     run_error: str | None = None  # an instruction that changes how a later RUN installs
     # (line, host) of each ENV in _MIRROR_SETTINGS that names a listed PyPI mirror, which the installs after it use.
     mirror_env: dict[str, tuple[int, str]] = {}
+    cutoff_env: tuple[int, str | None] | None = None
     dirs = {"/"}
     copies: list[_Copy] = []
     found: dict[Path, int] = {}
@@ -6149,6 +6168,23 @@ def _dockerfile_requirements(
             raise DockerfileError(reader.config_error)
         if install.uv and reader.uv_config_error:
             raise DockerfileError(reader.uv_config_error)
+        if install.uv and install.exclude_newer is None and (install.cutoff_prefix is not None or cutoff_env):
+            if install.cutoff_prefix is not None:
+                setting_line, (setting,) = number, install.cutoff_prefix
+            else:
+                assert cutoff_env is not None
+                setting_line, setting = cutoff_env
+            if install.sync or install.pytorch:
+                raise DockerfileError(f"line {setting_line}: UV_EXCLUDE_NEWER is only read for PyPI uv pip installs")
+            if setting is None:
+                raise DockerfileError(f"line {setting_line}: UV_EXCLUDE_NEWER is set to a value wheelgap can't read")
+            try:
+                parse_cutoff(setting)
+            except ValueError:
+                raise DockerfileError(
+                    f"line {setting_line}: UV_EXCLUDE_NEWER must be a date, a timestamp or a duration uv reads"
+                ) from None
+            install.exclude_newer = setting
         if error := next(
             (e for n, e in uv_value_errors.items() if _uv_reads(n, install) and n not in install.uv_run), None
         ):
@@ -6567,6 +6603,8 @@ def _dockerfile_requirements(
                     for world in assumed:
                         world.pop(name, None)
                 if unset:
+                    if name == "UV_EXCLUDE_NEWER":
+                        cutoff_env = (number, None)
                     # An ARG with no default and no --build-arg isn't in the RUN's environment (dispatchArg).
                     if _installer_setting(name):
                         report.notes.append(
@@ -6683,6 +6721,10 @@ def _dockerfile_requirements(
                     mirror_env[name] = (number, mirror)  # read as PyPI, with a note on each install that uses it
                 elif keyword == "ENV" and name == "PIP_TRUSTED_HOST" and (value or "").lower() in PYPI_MIRRORS:
                     pass  # trusting a listed mirror's host changes no file pip picks
+                elif keyword == "ENV" and name == "UV_EXCLUDE_NEWER":
+                    written = _written_value(args, name) if value is None else None
+                    from_env = _expand_word(written, before) if written is not None else None
+                    cutoff_env = (number, from_env[0] if from_env is not None and not from_env[1] else value)
                 elif _installer_setting(name):
                     # The value is left out: an index URL may hold credentials.
                     run_error = f"line {number}: {keyword} {name} may change what pip or uv installs"
@@ -6731,7 +6773,17 @@ def _dockerfile_requirements(
             body = "\n".join(bodies.get(number, []))
             reader.uv_names = set(uv_settings)
             for install in reader.read(
-                number, instruction, args, env, workdir, workdir_error, uv_system, arg_values, bash, body
+                number,
+                instruction,
+                args,
+                env,
+                workdir,
+                workdir_error,
+                uv_system,
+                arg_values,
+                bash,
+                body,
+                has_cutoff_env=cutoff_env is not None,
             ):
                 read_install(install)
     # A command that runs the project's own code may run pip: a warning in its place. One before an install may also

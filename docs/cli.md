@@ -608,8 +608,10 @@ with none left isn't picked, and a pin uploaded after it is `unknown`, since uv 
 (or a timestamp with no offset) as the end of that day in the build's local time zone, which wheelgap doesn't know:
 a package with a file uploaded where that end may fall, in any time zone, is `unknown`, so write the cutoff with an
 offset (`2024-05-28T00:00:00Z`) to check it. A duration (`"7 days"`) counts back from the time of the run, with a
-note. A file installed by two `uv pip install` lines with different cutoffs is an error, and so is `UV_EXCLUDE_NEWER`,
-which isn't read.
+note. The same cutoff is read from a Dockerfile's `ENV UV_EXCLUDE_NEWER=…` or a prefix
+`RUN UV_EXCLUDE_NEWER=… uv pip install …`. A cutoff flag overrides both; a RUN prefix overrides the stage's ENV for
+that command alone. An empty environment cutoff without a flag is invalid in uv and is refused. A file installed by
+two `uv pip install` lines with different cutoffs is an error.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel
