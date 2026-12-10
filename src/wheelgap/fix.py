@@ -980,7 +980,7 @@ class UvParents:
         the fetch fails, a specifier asks for a pre-release, an upload time can't be read."""
         packages = source.uv_packages or []
         locked = [i for i, p in enumerate(packages) if _key(p) == key]
-        floor = _lowest_python(source.requires_python)
+        floor = _lowest_lock_patch(source.requires_python)  # #1042: the patch uv's floor names, not a late one
         if (
             not locked
             or floor is None
@@ -1721,11 +1721,21 @@ def _holders(cell: Cell) -> list[str]:
 
 
 def _lowest_lock_patch(requires: str | None) -> str | None:
-    """The first stable CPython patch admitted by the lock, not the target's usual late-patch approximation."""
+    """The first stable CPython patch admitted by the lock, not the target's usual late-patch approximation.
+
+    As uv orders lock floors: an exclusive bound sorts below the next patch (`>3.11.0` is Excluded(3.11), under
+    Included(3.11.1)), so `>` reads as `>=` and a `!=` hole doesn't raise the floor:
+    https://github.com/astral-sh/uv/blob/0.13.9/crates/uv-distribution-types/src/requires_python.rs"""
     if not requires:
         return None
     try:
-        spec = SpecifierSet(requires)
+        spec = SpecifierSet(
+            ",".join(
+                (">=" + clause.version) if clause.operator == ">" else str(clause)
+                for clause in SpecifierSet(requires)
+                if clause.operator != "!="
+            )
+        )
         candidates = {(2, 7, 0), *((3, minor, 0) for minor in range(50))}
         # A specifier can start a range, or exclude a patch or whole minor. The first
         # admitted stable release must be at a boundary or immediately after it.

@@ -2104,8 +2104,9 @@ def test_fix_lifts_the_cap_when_the_release_leaves_out_an_older_python_of_the_lo
     [
         (">=3.11", "pandas>=2.1.1,<4"),
         (">=3.11.1", "pandas>=3.0.6"),
-        (">=3.11,!=3.11.0", "pandas>=3.0.6"),
-        (">3.11.0", "pandas>=3.0.6"),
+        # uv's floor for these two is Excluded(3.11), which it orders below Included(3.11.1): the cap lift is safe
+        (">=3.11,!=3.11.0", "pandas>=2.1.1,<4"),
+        (">3.11.0", "pandas>=2.1.1,<4"),
     ],
 )
 def test_fix_uses_the_uv_locks_first_patch(capsys, fake_pypi, gap_wheels, tmp_path, monkeypatch, lock_floor, suggested):
@@ -3687,6 +3688,10 @@ def test_fix_uv_lock_held_back_parent_newest_release_decides(
         # leaves out 3.12, which the lock covers: uv forks the lock by Python, and wheelgap doesn't follow a fork
         (">=3.12", ">=3.13", True),
         (">=3.13", ">=3.13", False),
+        # #1042: the lock's floor is its first patch (3.12.0), not a late one, so >=3.12.1 leaves it out
+        (">=3.12", ">=3.12.1", True),
+        (">=3.12.1", ">=3.12.1", False),
+        (">3.12.0", ">=3.12.1", True),  # uv reads the exclusive floor as below 3.12.1
     ],
 )
 def test_fix_uv_lock_held_back_parent_new_release_python(
