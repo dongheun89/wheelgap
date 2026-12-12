@@ -723,3 +723,30 @@ def run_in_process(tmp_path, data, issues=()):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         code = aw.main(args)
     return code, out.getvalue().strip()
+
+
+def test_a_gap_that_got_a_fix_drops_the_carried_list(tmp_path):
+    # The only waiting gap is released with a wheel: waiting is empty because it's fixed, not because the feed failed.
+    _, first, _ = plan(tmp_path, report(package(), slowlib()))
+    assert aw.WAITING_HEAD in first["body"]
+    fixed = package("slowlib", "2.0", {"musl-aarch64": upgrade("2.1")}, {"musl-aarch64": "missing"})
+    action, edited, _ = plan(tmp_path, report(package(), fixed), [issue(7, body=first["body"])])
+    assert action == "edit 7"
+    assert aw.WAITING_HEAD not in edited["body"] and aw.read_upstream(edited["body"]) == {}
+
+
+def test_a_gap_that_left_the_lockfile_drops_the_carried_list(tmp_path):
+    _, first, _ = plan(tmp_path, report(package(), slowlib()))
+    another = package("other", "1.0", {"linux-x86_64": upgrade("2.0")}, {"linux-x86_64": "source"})
+    action, edited, _ = plan(tmp_path, report(package(), another), [issue(7, body=first["body"])])
+    assert action == "edit 7" and aw.WAITING_HEAD not in edited["body"]
+
+
+def test_a_list_of_only_and_n_more_keeps_its_count_in_the_marker():
+    assert aw.read_upstream_more(aw.state_line(aw.fixed_gaps(report(package())), {}, 7)) == 7
+    current = aw.fixed_gaps(report(package()))
+    old = issue(7, body=aw.body(current, {}, "uv.lock", "", {}, 5))
+    assert aw.read_upstream_more(old["body"]) == 5
+    assert aw.decide(current, old, set(), {}, 7) == "edit"  # "and 5 more" became "and 7 more"
+    assert aw.decide(current, old, set(), {}, 5) == "none"
+    assert aw.decide(current, old, set(), {}, 0) == "none"  # nothing this time reads as a feed that wasn't read

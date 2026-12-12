@@ -61,7 +61,10 @@ UPSTREAM_STATES = ("none", "requested", "pr-open", "merged-unreleased", "release
 MAX_WAITING = 50  # list items; past that, a count
 WAITING_HEAD = "<p>No fix yet, and where each wheel stands upstream:</p>"
 # One line of the waiting list as waiting_lines writes it; a list carried over from the issue must be only these.
-_WAITING_ITEM = re.compile(r"<li><code>[^<>]*</code>(?: <code>[^<>]*</code>)? for <code>[^<>]*</code>: [^<>]*</li>")
+_ESCAPED = r"(?:[A-Za-z0-9 -]|&#[0-9]+;|…)*"  # only what ac.esc writes: an edited-in URL or @name doesn't match
+_WAITING_ITEM = re.compile(
+    rf"<li><code>{_ESCAPED}</code>(?: <code>{_ESCAPED}</code>)? for <code>{_ESCAPED}</code>: {_ESCAPED}</li>"
+)
 _WAITING_MORE = re.compile(r"<li>and [0-9]+ more</li>")
 FOOTER = (
     "<p>A scheduled wheelgap run keeps this issue up to date: it edits it as fixes come and go, and closes it when no "
@@ -154,6 +157,16 @@ def waiting_gaps(data: dict) -> dict[str, dict]:
     return out
 
 
+def no_fix_gaps(data: dict) -> set[str]:
+    """Keys of every gap the report has no fix for, with or without an upstream state."""
+    return {
+        gap_key(pkg["name"], target)
+        for pkg in data["packages"]
+        for target, fix in pkg["fix"].items()
+        if isinstance(target, str) and isinstance(fix, dict) and fix.get("kind") == "none"
+    }
+
+
 def unsure_gaps(data: dict) -> set[str]:
     """Keys this run can't answer for: a gap whose releases weren't looked up, or a target whose status is unknown."""
     out: set[str] = set()
@@ -214,7 +227,7 @@ def state_line(gaps: dict[str, dict], waiting: dict[str, dict] | None = None, mo
     state: dict[str, object] = {"v": 1, "gaps": {key: fix_summary(entry["fix"]) for key, entry in gaps.items()}}
     if waiting:
         state["upstream"] = {key: entry["state"] for key, entry in waiting.items()}
-    if waiting and more:
+    if more:  # also when the body shows only "and N more" (#1060 review)
         state["upstream_more"] = more
     encoded = base64.b64encode(json.dumps(state, sort_keys=True).encode("utf-8")).decode("ascii")
     return f"<!-- wheelgap-watch-state {encoded} -->"
@@ -258,7 +271,8 @@ def decide(
         moved = {key: entry["state"] for key, entry in (waiting or {}).items()}
         old = issue.get("body")
         # No upstream state at all this time reads as "the feed couldn't be read", not as "every state is gone".
-        return "edit" if moved and (moved != read_upstream(old) or more != read_upstream_more(old)) else "none"
+        changed = moved != read_upstream(old) or more != read_upstream_more(old)
+        return "edit" if (moved or more) and changed else "none"
     # Closed: by this run when nothing was left, or by a person. Either way, only something new reopens it.
     return "reopen" if set(now) - set(before) else "none"
 
@@ -447,7 +461,11 @@ def run(args: argparse.Namespace) -> int:
     old = issue.get("body") if issue is not None else None
     kept = None
     if not waiting and (lines := kept_list(old)) is not None:
-        kept = (lines, read_upstream(old), read_upstream_more(old))  # the feed wasn't read: keep what it showed
+        # The feed wasn't read: keep what the issue showed, but only while every gap it lists still has no fix in
+        # this report. A gap that got a fix, or left the lockfile, makes the old list wrong, so it's dropped.
+        states, still = read_upstream(old), no_fix_gaps(data)
+        if states and all(key in still and key not in current for key in states):
+            kept = (lines, states, read_upstream_more(old))
 
     def draft(shown, more, carried):
         # Sized as if every fix were new since the last check, the longest the table gets: how much of the list
