@@ -576,7 +576,8 @@ The states are `none` (no issue or pull request asks for the wheel yet, with whe
 `merged-unreleased` (merged, not released; with the package's usual days between releases when it has enough releases
 to say) and `released`, which adds no line: the next check finds the wheel itself. A state is looked up for the exact
 target first (`3.14 win-arm64`) and then for its Python (`3.14`). `--json --fix` has the same in the cell's
-`upstream`: `state`, `url`, `date` (the merge, or a pull request's last activity), `where_to_ask`, `last_release` and
+`upstream`: `state`, `text` (the line above without its `upstream:` label, `null` where the text adds none), `url`,
+`date` (the merge, or a pull request's last activity), `where_to_ask`, `last_release` and
 `median_release_days`, each `null` where the feed doesn't say; the key is absent when the feed says nothing about the
 cell, and present with `"state": "released"` where the text adds no line.
 

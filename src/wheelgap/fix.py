@@ -2724,7 +2724,7 @@ def to_json(cell: Cell) -> dict[str, object]:
         "build_packages": None if cell.build is None else build_json(cell.build),
     }
     if cell.upstream is not None:  # only when the tracker's feed says where the wheel stands (#1030)
-        out["upstream"] = upstream.to_json(cell.upstream)
+        out["upstream"] = upstream.to_json(cell.row.package.name, cell.upstream)
     if cell.reason == HELD_BACK:  # what the text's no-fix line names: the newer release, and what rules it out
         out["newer"] = cell.version
         out["held_by"] = [{"package": p, "requires": req} for p, req in dict.fromkeys(cell.held)]

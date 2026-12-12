@@ -177,10 +177,12 @@ def text(name: str, state: State) -> str | None:
     return said
 
 
-def to_json(state: State) -> dict[str, object]:
-    """--json --fix (and the MCP): a no-fix cell's `upstream`."""
+def to_json(name: str, state: State) -> dict[str, object]:
+    """--json --fix (and the MCP): a no-fix cell's `upstream`. `text` is the line the report prints, or None where it
+    prints none (released), so the Action's watch issue says the same without building it again."""
     return {
         "state": state.state,
+        "text": text(name, state),
         "url": state.url,
         "date": None if state.date is None else state.date.isoformat(),
         "where_to_ask": state.where_to_ask,

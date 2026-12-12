@@ -120,6 +120,8 @@ def test_markdown_and_json_carry_it_too(capsys, fake_pypi, upstream_status):
     assert cell["kind"] == "none"
     assert cell["upstream"] == {
         "state": "merged-unreleased",
+        "text": f"a change that adds this wheel was merged on 2 Dec 2026 but isn't released yet: {PULL}; "
+        "nowheels usually releases every ~60 days (last on 3 Oct 2026)",
         "url": PULL,
         "date": "2026-12-02",
         "where_to_ask": None,
@@ -138,7 +140,7 @@ def test_json_says_released_even_though_the_text_adds_nothing(capsys, fake_pypi,
     upstream_status.add("nowheels", "3.14t", "released", url=PULL)
     _, out, _ = run(capsys, *NOWHEELS, "--fix", "--json")
     (cell,) = json.loads(out)["packages"][0]["fix"].values()
-    assert cell["upstream"]["state"] == "released"
+    assert cell["upstream"]["state"] == "released" and cell["upstream"]["text"] is None
 
 
 @pytest.mark.parametrize(
